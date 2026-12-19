@@ -4865,6 +4865,7 @@
       });
       let encontrados = 0;
       let duplicados = 0;
+      let creados = 0;
       const sinGasto = [];
 
       elements.importUberBtn.disabled = true;
@@ -4881,7 +4882,39 @@
 
           const candidatos = gastos.filter((gasto) => gasto.fecha === item.fecha);
           if (!candidatos.length) {
-            sinGasto.push(item.fecha);
+            // No habia gasto ese dia: se crea uno nuevo con los datos del
+            // proyecto activo (concepto UBER, monto y fecha de la factura).
+            // Si no hay periodo que contenga la fecha, se avisa y se omite.
+            if (!isExpenseDateAllowed(item.fecha)) {
+              sinGasto.push(item.fecha);
+              continue;
+            }
+            let monto = 0;
+            try {
+              const texto = await getInvoicePdfText(item.dataUrl);
+              const total = findInvoiceTotal(texto);
+              if (total > 0) monto = total;
+            } catch {
+              // sin monto legible: queda en 0 y se ajusta a mano
+            }
+            const payloadNuevo = {
+              concepto: "UBER",
+              nombreGasto: "TRANSPORTE",
+              conceptoCompleto: "UBER TRANSPORTE",
+              monto,
+              fecha: item.fecha,
+              valeAzul: false,
+              invoiceUrl: item.dataUrl,
+              invoiceName: item.base.slice(0, 120),
+              invoiceType: "application/pdf",
+              invoiceSize: item.blob.size,
+              projectId: state.activeProjectId,
+              projectName: proyecto.name || "",
+              createdAt: Date.now(),
+              updatedAt: Date.now()
+            };
+            await set(push(dbRef(state.db, EXPENSES_PATH)), payloadNuevo);
+            creados += 1;
             continue;
           }
 
@@ -4915,6 +4948,10 @@
 
       const fechasUnicas = Array.from(new Set(sinGasto)).sort();
       const leidasDePdf = entradas.filter((i) => i.fuente === "pdf").length;
+      const resumen = [];
+      if (encontrados) resumen.push(`${encontrados} factura(s) adjuntada(s) a gasto existente`);
+      if (creados) resumen.push(`${creados} gasto(s) de Uber creado(s) automaticamente`);
+      if (duplicados) resumen.push(`${duplicados} ya tenian factura`);
 
       if (elements.uberImportStatus) {
         elements.uberImportStatus.textContent = sinFecha
@@ -4922,20 +4959,16 @@
           : "Comprobantes listos. La fecha se lee de cada factura.";
       }
 
-      if (encontrados && duplicados) {
-        setMessage("warning", `${encontrados} factura(s) adjuntada(s). ${duplicados} ya tenian factura y se dejaron como estaban.`);
-      } else if (encontrados) {
-        setMessage("success", `${encontrados} factura(s) adjuntada(s) al gasto del dia que indica cada una.`
-          + (leidasDePdf ? ` Fecha leida del contenido en ${leidasDePdf}.` : ""));
-      } else if (duplicados) {
-        setMessage("warning", `Todos esos dias ya tenian factura asignada. No se sobrescribio nada.`);
+      if (resumen.length) {
+        setMessage(creados || encontrados ? "success" : "warning",
+          resumen.join(". ") + "." + (leidasDePdf ? ` Fecha leida del contenido en ${leidasDePdf}.` : ""));
       } else {
         setMessage("warning", "No se adjunto ninguna factura.");
       }
       if (sinFecha) {
         setMessage("warning", `${sinFecha} archivo(s) sin fecha legible. El PDF puede ser una imagen; asignalos a mano.`);
-      } else if (fechasUnicas.length && !encontrados) {
-        setMessage("warning", `Sin gasto registrado esos dias: ${fechasUnicas.slice(0, 5).join(", ")}.`);
+      } else if (fechasUnicas.length && !encontrados && !creados) {
+        setMessage("warning", `Esos dias quedan fuera del periodo del proyecto: ${fechasUnicas.slice(0, 5).join(", ")}.`);
       }
     }
 
