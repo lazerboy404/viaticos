@@ -149,7 +149,7 @@ def fecha_de_subtitle(sub: str) -> date | None:
     return fecha
 
 
-def leer_historial(page, lotes: int = 15, hasta_fecha: date | None = None, visible: bool = True) -> list[dict]:
+def leer_historial(page, lotes: int = 15, hasta_fecha: date | None = None) -> list[dict]:
     # un request de graphql ya hecho nos da el csrf que exige la API
     headers = capturar_csrf(page)
 
@@ -200,14 +200,13 @@ def leer_historial(page, lotes: int = 15, hasta_fecha: date | None = None, visib
         if not acts and token is None:
             # el primer golpe con el token que cargo la pagina puede ser
             # rechazado (csrf viejo): recargar pide uno nuevo y reintentar
-            if visible:
-                print("    (lote inicial vacio; recargando para refrescar el csrf)")
-                page.goto("https://riders.uber.com/trips", wait_until="domcontentloaded")
-                page.wait_for_timeout(3000)
-                nuevos = capturar_csrf(page, esperar_ms=7000)
-                if nuevos:
-                    headers = nuevos
-                    acts, nuevo_token = pedir(token)
+            print("    (lote inicial vacio; recargando para refrescar el csrf)")
+            page.goto("https://riders.uber.com/trips", wait_until="domcontentloaded")
+            page.wait_for_timeout(3000)
+            nuevos = capturar_csrf(page, esperar_ms=7000)
+            if nuevos:
+                headers = nuevos
+                acts, nuevo_token = pedir(token)
         if not acts:
             if token is None:
                 print("    (sigue vacio; revisa sesion/permisos)")
@@ -298,7 +297,7 @@ def main() -> int:
     parser.add_argument("--max", type=int, default=20)
     parser.add_argument("--lotes", type=int, default=15)
     parser.add_argument("--visible", action="store_true",
-                        help="fuerza la ventana visible (por defecto va oculta)")
+                        help="abre la ventana de Uber normal (por defecto minimizada)")
     args = parser.parse_args()
 
     # inicializar antes del if: en modo lista el nombre del ZIP usa
@@ -332,50 +331,56 @@ def main() -> int:
     salida.mkdir(parents=True, exist_ok=True)
 
     perfil = str(Path.home() / ".uber_viaticos_perfil")
-    # primera pasada: ventana oculta; si Uber pide iniciar sesion, se
-    # relanza visible para que el usuario pueda hacerlo (la sesion queda
-    # guardada y las proximas corridas vuelven a ir ocultas)
-    for visible in ([True] if args.visible else [False, True]):
-        if visible:
-            print("Abriendo la ventana de Uber para iniciar sesion...")
-        else:
-            print("Ventana oculta (la sesion guardada se reutiliza).")
-        with sync_playwright() as pw:
-            ctx = pw.chromium.launch_persistent_context(
-                user_data_dir=perfil,
-                headless=not visible,
-                viewport={"width": 1400, "height": 950},
-                accept_downloads=True,
-            )
+    # La ventana se abre MINIMIZADA (no headless): Uber ve un navegador real
+    # y la sesion guardada funciona, pero no interrumpe. Si hace falta
+    # iniciar sesion, la ventana se restaura sola y espera.
+    with sync_playwright() as pw:
+        ctx = pw.chromium.launch_persistent_context(
+            user_data_dir=perfil,
+            headless=False,
+            viewport={"width": 1400, "height": 950},
+            accept_downloads=True,
+        )
+        if not args.visible:
+            # minimizar la ventana tras abrir. Playwright no acepta
+            # 'minimized' en launch_persistent_context, se hace por CDP; el
+            # windowId real viene de Browser.getWindowForTarget.
             try:
-                return _ejecutar_descarga(ctx, pw, args, visible)
-            except SesionRequerida:
+                pagina_cdp = ctx.pages[0] if ctx.pages else ctx.new_page()
+                cdp = ctx.new_cdp_session(pagina_cdp)
+                target = cdp.send("Browser.getWindowForTarget")
+                cdp.send("Browser.setWindowBounds",
+                         {"windowId": target["windowId"], "bounds": {"windowState": "minimized"}})
+            except Exception as exc:
+                print(f"(no se pudo minimizar la ventana: {exc})")
+        try:
+            return _ejecutar_descarga(ctx, pw, args, mostrar=not args.visible)
+        except Exception:
+            try:
                 ctx.close()
-                if visible:
-                    raise SystemExit("No se detecto la sesion. Vuelve a intentar.") from None
-                print("Uber pide verificar tu sesion; paso a mostrar la ventana.\n")
-                continue
-    raise SystemExit("No se detecto la sesion.")
+            except Exception:
+                pass
+            raise
 
 
 class SesionRequerida(Exception):
     pass
 
 
-def _ejecutar_descarga(ctx, pw, args, visible: bool) -> int:
+def _ejecutar_descarga(ctx, pw, args, mostrar: bool) -> int:
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
 
-        # el primer golpe de graphql de la pagina sale con un token de csrf
-        # que Uber puede rechazar en headless; se recarga para forzar uno
-        # nuevo (esperar_sesion lo hace de todas formas)
         page.goto("https://riders.uber.com/trips", wait_until="domcontentloaded")
         page.wait_for_timeout(5000)
         url = page.url.lower()
         if "login" in url or "signin" in url or "auth" in url:
-            if not visible:
-                raise SesionRequerida()
+            # la ventana esta minimizada: se trae al frente para iniciar sesion
+            try:
+                page.bring_to_front()
+            except Exception:
+                pass
             print("=" * 62)
-            print("INICIA SESION EN LA VENTANA DE UBER QUE SE ABRIO.")
+            print("INICIA SESION EN LA VENTANA DE UBER.")
             print("Tienes 5 minutos. La sesion queda guardada para la proxima.")
             print("=" * 62)
             deadline = time.time() + 300
@@ -388,12 +393,12 @@ def _ejecutar_descarga(ctx, pw, args, visible: bool) -> int:
             else:
                 raise SystemExit("No se detecto la sesion. Vuelve a intentar.")
         else:
-            print("Sesion guardada reutilizada.\n")
+            print("Sesion guardada reutilizada (la ventana queda minimizada).\n")
 
-        return _descargar(ctx, page, args, visible=visible)
+        return _descargar(ctx, page, args)
 
 
-def _descargar(ctx, page, args, visible: bool) -> int:
+def _descargar(ctx, page, args) -> int:
     # recalcula las fechas objetivo igual que main()
     if args.dias:
         dias_objetivo = parse_dias_lista(args.dias)
@@ -411,12 +416,7 @@ def _descargar(ctx, page, args, visible: bool) -> int:
     # bajar paquetes en cuanto el historial alcance esa fecha
     tope = min(dias_objetivo) if dias_objetivo else desde
     print(f"Leyendo historial por API (hasta {args.lotes} lotes, parando en {tope.isoformat()})...")
-    viajes = leer_historial(page, lotes=args.lotes, hasta_fecha=tope, visible=visible)
-    if not viajes and visible is False:
-        # headless + graphql vacio: casi siempre es que Uber quiere
-        # sesion/verificacion visible; se reintenta con ventana abierta
-        ctx.close()
-        raise SesionRequerida()
+    viajes = leer_historial(page, lotes=args.lotes, hasta_fecha=tope)
     if dias_objetivo is not None:
         rango = [v for v in viajes if v["fecha"] in dias_objetivo]
         print(f"Historial: {len(viajes)} viajes leidos, {len(rango)} en los dias pedidos.")
