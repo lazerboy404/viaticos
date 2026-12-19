@@ -149,12 +149,7 @@ def fecha_de_subtitle(sub: str) -> date | None:
     return fecha
 
 
-def leer_historial(page, lotes: int = 15, hasta_fecha: date | None = None) -> list[dict]:
-    """lee el historial directo de la API graphql 'Activities' con fetch
-    dentro de la pagina (sin render ni clics en 'Mas'): pide un lote, lee el
-    nextPageToken y pide el siguiente. En cuanto el ultimo viaje leido ya es
-    mas viejo que 'hasta_fecha', deja de pedir (Uber entrega en orden inverso).
-    Regresa [{uuid, fecha, monto, titulo}]."""
+def leer_historial(page, lotes: int = 15, hasta_fecha: date | None = None, visible: bool = True) -> list[dict]:
     # un request de graphql ya hecho nos da el csrf que exige la API
     headers = capturar_csrf(page)
 
@@ -202,9 +197,20 @@ def leer_historial(page, lotes: int = 15, hasta_fecha: date | None = None) -> li
 
     for _ in range(lotes):
         acts, nuevo_token = pedir(token)
+        if not acts and token is None:
+            # el primer golpe con el token que cargo la pagina puede ser
+            # rechazado (csrf viejo): recargar pide uno nuevo y reintentar
+            if visible:
+                print("    (lote inicial vacio; recargando para refrescar el csrf)")
+                page.goto("https://riders.uber.com/trips", wait_until="domcontentloaded")
+                page.wait_for_timeout(3000)
+                nuevos = capturar_csrf(page, esperar_ms=7000)
+                if nuevos:
+                    headers = nuevos
+                    acts, nuevo_token = pedir(token)
         if not acts:
             if token is None:
-                print("    (lote inicial vacio; revisa sesion/permisos)")
+                print("    (sigue vacio; revisa sesion/permisos)")
             break
         for act in acts:
             uuid = act.get("uuid")
@@ -291,6 +297,8 @@ def main() -> int:
     parser.add_argument("--listar", action="store_true")
     parser.add_argument("--max", type=int, default=20)
     parser.add_argument("--lotes", type=int, default=15)
+    parser.add_argument("--visible", action="store_true",
+                        help="fuerza la ventana visible (por defecto va oculta)")
     args = parser.parse_args()
 
     # inicializar antes del if: en modo lista el nombre del ZIP usa
@@ -323,105 +331,170 @@ def main() -> int:
     salida = Path(args.salida).resolve()
     salida.mkdir(parents=True, exist_ok=True)
 
-    with sync_playwright() as pw:
-        ctx = pw.chromium.launch_persistent_context(
-            user_data_dir=str(Path.home() / ".uber_viaticos_perfil"),
-            headless=False,
-            viewport={"width": 1400, "height": 950},
-            accept_downloads=True,
-        )
+    perfil = str(Path.home() / ".uber_viaticos_perfil")
+    # primera pasada: ventana oculta; si Uber pide iniciar sesion, se
+    # relanza visible para que el usuario pueda hacerlo (la sesion queda
+    # guardada y las proximas corridas vuelven a ir ocultas)
+    for visible in ([True] if args.visible else [False, True]):
+        if visible:
+            print("Abriendo la ventana de Uber para iniciar sesion...")
+        else:
+            print("Ventana oculta (la sesion guardada se reutiliza).")
+        with sync_playwright() as pw:
+            ctx = pw.chromium.launch_persistent_context(
+                user_data_dir=perfil,
+                headless=not visible,
+                viewport={"width": 1400, "height": 950},
+                accept_downloads=True,
+            )
+            try:
+                return _ejecutar_descarga(ctx, pw, args, visible)
+            except SesionRequerida:
+                ctx.close()
+                if visible:
+                    raise SystemExit("No se detecto la sesion. Vuelve a intentar.") from None
+                print("Uber pide verificar tu sesion; paso a mostrar la ventana.\n")
+                continue
+    raise SystemExit("No se detecto la sesion.")
+
+
+class SesionRequerida(Exception):
+    pass
+
+
+def _ejecutar_descarga(ctx, pw, args, visible: bool) -> int:
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
 
-        esperar_sesion(page)
-        # en modo lista solo interesa el dia mas viejo pedido: se deja de
-        # bajar paquetes en cuanto el historial alcance esa fecha
-        tope = min(dias_objetivo) if dias_objetivo else desde
-        print(f"Leyendo historial por API (hasta {args.lotes} lotes, parando en {tope.isoformat()})...")
-        viajes = leer_historial(page, lotes=args.lotes, hasta_fecha=tope)
-        if dias_objetivo is not None:
-            rango = [v for v in viajes if v["fecha"] in dias_objetivo]
-            print(f"Historial: {len(viajes)} viajes leidos, {len(rango)} en los dias pedidos.")
-        else:
-            rango = [v for v in viajes if desde <= v["fecha"] <= hasta]
-            print(f"Historial: {len(viajes)} viajes leidos, {len(rango)} en el rango {desde} a {hasta}.")
-
-        if not rango:
-            if not viajes:
-                print("No pude leer el historial de Uber (revisa la sesion e intenta de nuevo).")
+        # el primer golpe de graphql de la pagina sale con un token de csrf
+        # que Uber puede rechazar en headless; se recarga para forzar uno
+        # nuevo (esperar_sesion lo hace de todas formas)
+        page.goto("https://riders.uber.com/trips", wait_until="domcontentloaded")
+        page.wait_for_timeout(5000)
+        url = page.url.lower()
+        if "login" in url or "signin" in url or "auth" in url:
+            if not visible:
+                raise SesionRequerida()
+            print("=" * 62)
+            print("INICIA SESION EN LA VENTANA DE UBER QUE SE ABRIO.")
+            print("Tienes 5 minutos. La sesion queda guardada para la proxima.")
+            print("=" * 62)
+            deadline = time.time() + 300
+            while time.time() < deadline:
+                page.wait_for_timeout(2000)
+                if "/trips" in page.url and "login" not in page.url.lower():
+                    print("Sesion detectada.\n")
+                    page.wait_for_timeout(3000)
+                    break
             else:
-                # decir que dias si hay, para no dejar al usuario adivinando
-                recientes = sorted({v["fecha"] for v in viajes}, reverse=True)[:8]
-                lista = ", ".join(d.strftime("%d/%m") for d in recientes)
-                print(f"No hay viajes esos dias. Los dias mas recientes de tu historial son: {lista}.")
-            ctx.close()
-            return 1
+                raise SystemExit("No se detecto la sesion. Vuelve a intentar.")
+        else:
+            print("Sesion guardada reutilizada.\n")
 
-        if args.listar:
-            for v in rango:
-                print(f"  {v['fecha'].isoformat()}  {v['monto']} MXN  {v['titulo'][:40]}")
-            ctx.close()
-            return 0
+        return _descargar(ctx, page, args, visible=visible)
 
-        # en modo lista, avisar que dias pedidos no tienen NINGUN viaje:
-        # el silencio de antes hacia pensar que si se bajo algo
-        if dias_objetivo:
-            fechas_con_viaje = {v["fecha"] for v in rango}
-            vacios = [d for d in dias_objetivo if d not in fechas_con_viaje]
-            if vacios:
-                lista = ", ".join(d.strftime("%d/%m") for d in vacios)
-                print(f"Sin viajes de Uber esos dias: {lista}.")
 
-        headers = capturar_csrf(page)
-        if not any("csrf" in k.lower() for k in headers):
-            print("AVISO: no capture el csrf; los llamadas pueden fallar.")
+def _descargar(ctx, page, args, visible: bool) -> int:
+    # recalcula las fechas objetivo igual que main()
+    if args.dias:
+        dias_objetivo = parse_dias_lista(args.dias)
+        desde, hasta = dias_objetivo[0], dias_objetivo[-1]
+    else:
+        desde, hasta = parse_date(args.desde), parse_date(args.hasta)
+        if hasta < desde and desde.year == hasta.year:
+            hasta = hasta.replace(year=hasta.year + 1)
+        dias_objetivo = None
 
-        guardados: list[Path] = []
-        indice_por_fecha: dict[date, int] = {}
-        omitidos = 0
-        for v in rango[: args.max]:
-            dia = v["fecha"]
-            files = llamar_invoice_files(page, v["uuid"], headers)
-            urls = [f.get("downloadURL") for f in (files or {}).get("files", []) if f.get("downloadURL")]
-            pdf = next((u for u in urls if ".pdf" in u), None)
-            if not pdf:
-                print(f"--- {dia.isoformat()} {v['monto']} MXN ({v['titulo'][:30]}): sin factura fiscal")
-                omitidos += 1
-                continue
-            indice_por_fecha[dia] = indice_por_fecha.get(dia, 0) + 1
-            n = indice_por_fecha[dia]
-            print(f"\n--- {dia.isoformat()} viaje {n}: {v['monto']} MXN ({v['titulo'][:30]}) ---")
-            try:
-                resp = ctx.request.get(pdf, max_redirects=5)
-                if resp.ok:
-                    destino = salida / f"{dia.isoformat()}-uber-factura-{n}.pdf"
-                    destino.write_bytes(resp.body())
-                    guardados.append(destino)
-                    print(f"    guardado: {destino.name} ({len(resp.body()) // 1024} KB)")
-                else:
-                    print(f"    la descarga respondio {resp.status}")
-            except Exception as exc:  # noqa: BLE001
-                print(f"    fallo la descarga: {exc}")
+    salida = Path(args.salida).resolve()
+    salida.mkdir(parents=True, exist_ok=True)
 
+    # en modo lista solo interesa el dia mas viejo pedido: se deja de
+    # bajar paquetes en cuanto el historial alcance esa fecha
+    tope = min(dias_objetivo) if dias_objetivo else desde
+    print(f"Leyendo historial por API (hasta {args.lotes} lotes, parando en {tope.isoformat()})...")
+    viajes = leer_historial(page, lotes=args.lotes, hasta_fecha=tope, visible=visible)
+    if not viajes and visible is False:
+        # headless + graphql vacio: casi siempre es que Uber quiere
+        # sesion/verificacion visible; se reintenta con ventana abierta
         ctx.close()
+        raise SesionRequerida()
+    if dias_objetivo is not None:
+        rango = [v for v in viajes if v["fecha"] in dias_objetivo]
+        print(f"Historial: {len(viajes)} viajes leidos, {len(rango)} en los dias pedidos.")
+    else:
+        rango = [v for v in viajes if desde <= v["fecha"] <= hasta]
+        print(f"Historial: {len(viajes)} viajes leidos, {len(rango)} en el rango {desde} a {hasta}.")
 
-        if not guardados:
-            print("\nNo se descargo ninguna factura.")
-            return 1
+    if not rango:
+        if not viajes:
+            print("No pude leer el historial de Uber (revisa la sesion e intenta de nuevo).")
+        else:
+            # decir que dias si hay, para no dejar al usuario adivinando
+            recientes = sorted({v["fecha"] for v in viajes}, reverse=True)[:8]
+            lista = ", ".join(d.strftime("%d/%m") for d in recientes)
+            print(f"No hay viajes esos dias. Los dias mas recientes de tu historial son: {lista}.")
+        return 1
 
-        nombre_zip = (
-            f"uber_{'_'.join(d.isoformat() for d in dias_objetivo)}.zip"
-            if dias_objetivo and len(dias_objetivo) <= 4
-            else f"uber_{desde.isoformat()}_{hasta.isoformat()}.zip"
-        )
-        zip_path = salida / nombre_zip
-        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            for pdf in guardados:
-                zf.write(pdf, pdf.name)
-
-        print(f"\n{len(guardados)} factura(s) descargada(s).")
-        print(f"ZIP listo: {zip_path}")
-        print("En la app: boton 'Importar facturas Uber' > eliges ese ZIP.")
+    if args.listar:
+        for v in rango:
+            print(f"  {v['fecha'].isoformat()}  {v['monto']} MXN  {v['titulo'][:40]}")
         return 0
+
+    # en modo lista, avisar que dias pedidos no tienen NINGUN viaje:
+    # el silencio de antes hacia pensar que si se bajo algo
+    if dias_objetivo:
+        fechas_con_viaje = {v["fecha"] for v in rango}
+        vacios = [d for d in dias_objetivo if d not in fechas_con_viaje]
+        if vacios:
+            lista = ", ".join(d.strftime("%d/%m") for d in vacios)
+            print(f"Sin viajes de Uber esos dias: {lista}.")
+
+    headers = capturar_csrf(page)
+    if not any("csrf" in k.lower() for k in headers):
+        print("AVISO: no capture el csrf; los llamadas pueden fallar.")
+
+    guardados: list[Path] = []
+    indice_por_fecha: dict[date, int] = {}
+    for v in rango[: args.max]:
+        dia = v["fecha"]
+        files = llamar_invoice_files(page, v["uuid"], headers)
+        urls = [f.get("downloadURL") for f in (files or {}).get("files", []) if f.get("downloadURL")]
+        pdf = next((u for u in urls if ".pdf" in u), None)
+        if not pdf:
+            print(f"--- {dia.isoformat()} {v['monto']} MXN ({v['titulo'][:30]}): sin factura fiscal")
+            continue
+        indice_por_fecha[dia] = indice_por_fecha.get(dia, 0) + 1
+        n = indice_por_fecha[dia]
+        print(f"\n--- {dia.isoformat()} viaje {n}: {v['monto']} MXN ({v['titulo'][:30]}) ---")
+        try:
+            resp = ctx.request.get(pdf, max_redirects=5)
+            if resp.ok:
+                destino = salida / f"{dia.isoformat()}-uber-factura-{n}.pdf"
+                destino.write_bytes(resp.body())
+                guardados.append(destino)
+                print(f"    guardado: {destino.name} ({len(resp.body()) // 1024} KB)")
+            else:
+                print(f"    la descarga respondio {resp.status}")
+        except Exception as exc:  # noqa: BLE001
+            print(f"    fallo la descarga: {exc}")
+
+    if not guardados:
+        print("\nNo se descargo ninguna factura.")
+        return 1
+
+    nombre_zip = (
+        f"uber_{'_'.join(d.isoformat() for d in dias_objetivo)}.zip"
+        if dias_objetivo and len(dias_objetivo) <= 4
+        else f"uber_{desde.isoformat()}_{hasta.isoformat()}.zip"
+    )
+    zip_path = salida / nombre_zip
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for pdf in guardados:
+            zf.write(pdf, pdf.name)
+
+    print(f"\n{len(guardados)} factura(s) descargada(s).")
+    print(f"ZIP listo: {zip_path}")
+    print("En la app: boton 'Importar facturas Uber' > eliges ese ZIP.")
+    return 0
 
 
 if __name__ == "__main__":
