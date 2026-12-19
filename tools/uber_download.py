@@ -17,12 +17,48 @@ Requisitos:  pip install playwright  y  python -m playwright install chromium
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
 import time
 import zipfile
 from datetime import date, datetime, timedelta
 from pathlib import Path
+
+# ---- colores de consola (ANSI; Windows 10+ con chcp 65001) ----
+if os.name == "nt":
+    os.system("")  # activa la interpretabcion ANSI en cmd de Windows
+
+
+class C:
+    VERDE = "\033[92m"
+    AMARILLO = "\033[93m"
+    CYAN = "\033[96m"
+    ROJO = "\033[91m"
+    GRIS = "\033[90m"
+    NEGRITA = "\033[1m"
+    FIN = "\033[0m"
+
+
+def p_titulo(msg: str) -> None:
+    print(f"\n{C.CYAN}{C.NEGRITA}{msg}{C.FIN}")
+
+
+def p_ok(msg: str) -> None:
+    print(f"  {C.VERDE}[ok]{C.FIN} {msg}")
+
+
+def p_aviso(msg: str) -> None:
+    print(f"  {C.AMARILLO}[!]{C.FIN}  {msg}")
+
+
+def p_error(msg: str) -> None:
+    print(f"  {C.ROJO}[x]{C.FIN}  {msg}")
+
+
+def p_info(msg: str) -> None:
+    print(f"  {C.GRIS}{msg}{C.FIN}")
+
 
 MESES_ES = {
     "ene": 1, "feb": 2, "mar": 3, "abr": 4, "may": 5, "jun": 6,
@@ -190,7 +226,7 @@ def leer_historial(page, lotes: int = 15, hasta_fecha: date | None = None) -> li
         page.wait_for_timeout(1500)
     if not headers:
         # la primera llamada de la pagina puede no llegar a tiempo: recargar
-        print("    (sin csrf a la vista, recargando para capturarlo)")
+        p_info("(recargando para capturar la llave de sesion...)")
         page.goto("https://riders.uber.com/trips", wait_until="domcontentloaded")
         page.wait_for_timeout(3000)
         headers = capturar_csrf(page, esperar_ms=7000)
@@ -200,7 +236,7 @@ def leer_historial(page, lotes: int = 15, hasta_fecha: date | None = None) -> li
         if not acts and token is None:
             # el primer golpe con el token que cargo la pagina puede ser
             # rechazado (csrf viejo): recargar pide uno nuevo y reintentar
-            print("    (lote inicial vacio; recargando para refrescar el csrf)")
+            p_info("(refrescando la sesion de la pagina...)")
             page.goto("https://riders.uber.com/trips", wait_until="domcontentloaded")
             page.wait_for_timeout(3000)
             nuevos = capturar_csrf(page, esperar_ms=7000)
@@ -209,7 +245,7 @@ def leer_historial(page, lotes: int = 15, hasta_fecha: date | None = None) -> li
                 acts, nuevo_token = pedir(token)
         if not acts:
             if token is None:
-                print("    (sigue vacio; revisa sesion/permisos)")
+                p_info("(historial vacio; revisa sesion/permisos)")
             break
         for act in acts:
             uuid = act.get("uuid")
@@ -352,7 +388,7 @@ def main() -> int:
                 cdp.send("Browser.setWindowBounds",
                          {"windowId": target["windowId"], "bounds": {"windowState": "minimized"}})
             except Exception as exc:
-                print(f"(no se pudo minimizar la ventana: {exc})")
+                p_info(f"(la ventana no se pudo minimizar: {exc})")
         try:
             return _ejecutar_descarga(ctx, pw, args, mostrar=not args.visible)
         except Exception:
@@ -379,21 +415,19 @@ def _ejecutar_descarga(ctx, pw, args, mostrar: bool) -> int:
                 page.bring_to_front()
             except Exception:
                 pass
-            print("=" * 62)
-            print("INICIA SESION EN LA VENTANA DE UBER.")
-            print("Tienes 5 minutos. La sesion queda guardada para la proxima.")
-            print("=" * 62)
+            p_titulo("INICIA SESION EN LA VENTANA DE UBER")
+            p_info("Tienes 5 minutos. La sesion queda guardada para la proxima.")
             deadline = time.time() + 300
             while time.time() < deadline:
                 page.wait_for_timeout(2000)
                 if "/trips" in page.url and "login" not in page.url.lower():
-                    print("Sesion detectada.\n")
+                    p_ok("Sesion detectada.")
                     page.wait_for_timeout(3000)
                     break
             else:
                 raise SystemExit("No se detecto la sesion. Vuelve a intentar.")
         else:
-            print("Sesion guardada reutilizada (la ventana queda minimizada).\n")
+            p_ok("Sesion de Uber lista (ventana minimizada).")
 
         return _descargar(ctx, page, args)
 
@@ -415,23 +449,23 @@ def _descargar(ctx, page, args) -> int:
     # en modo lista solo interesa el dia mas viejo pedido: se deja de
     # bajar paquetes en cuanto el historial alcance esa fecha
     tope = min(dias_objetivo) if dias_objetivo else desde
-    print(f"Leyendo historial por API (hasta {args.lotes} lotes, parando en {tope.isoformat()})...")
+    p_titulo("LEYENDO HISTORIAL DE UBER")
     viajes = leer_historial(page, lotes=args.lotes, hasta_fecha=tope)
     if dias_objetivo is not None:
         rango = [v for v in viajes if v["fecha"] in dias_objetivo]
-        print(f"Historial: {len(viajes)} viajes leidos, {len(rango)} en los dias pedidos.")
+        p_info(f"{len(rango)} viaje(s) en los dias pedidos.")
     else:
         rango = [v for v in viajes if desde <= v["fecha"] <= hasta]
-        print(f"Historial: {len(viajes)} viajes leidos, {len(rango)} en el rango {desde} a {hasta}.")
+        p_info(f"{len(rango)} viaje(s) del {desde.strftime('%d/%m')} al {hasta.strftime('%d/%m')}.")
 
     if not rango:
         if not viajes:
-            print("No pude leer el historial de Uber (revisa la sesion e intenta de nuevo).")
+            p_error("No pude leer el historial de Uber. Revisa la sesion e intenta de nuevo.")
         else:
             # decir que dias si hay, para no dejar al usuario adivinando
             recientes = sorted({v["fecha"] for v in viajes}, reverse=True)[:8]
             lista = ", ".join(d.strftime("%d/%m") for d in recientes)
-            print(f"No hay viajes esos dias. Los dias mas recientes de tu historial son: {lista}.")
+            p_aviso(f"Esos dias no tienen viajes. Tus dias mas recientes: {lista}.")
         return 1
 
     if args.listar:
@@ -446,11 +480,12 @@ def _descargar(ctx, page, args) -> int:
         vacios = [d for d in dias_objetivo if d not in fechas_con_viaje]
         if vacios:
             lista = ", ".join(d.strftime("%d/%m") for d in vacios)
-            print(f"Sin viajes de Uber esos dias: {lista}.")
+            p_aviso(f"Sin viajes de Uber: {lista}.")
 
+    p_titulo("BAJANDO FACTURAS")
     headers = capturar_csrf(page)
     if not any("csrf" in k.lower() for k in headers):
-        print("AVISO: no capture el csrf; los llamadas pueden fallar.")
+        p_aviso("No capture el csrf; las llamadas pueden fallar.")
 
     guardados: list[Path] = []
     indice_por_fecha: dict[date, int] = {}
@@ -460,25 +495,25 @@ def _descargar(ctx, page, args) -> int:
         urls = [f.get("downloadURL") for f in (files or {}).get("files", []) if f.get("downloadURL")]
         pdf = next((u for u in urls if ".pdf" in u), None)
         if not pdf:
-            print(f"--- {dia.isoformat()} {v['monto']} MXN ({v['titulo'][:30]}): sin factura fiscal")
+            p_aviso(f"{dia.strftime('%d/%m')} {v['monto']} MXN: sin factura fiscal (se omite).")
             continue
         indice_por_fecha[dia] = indice_por_fecha.get(dia, 0) + 1
         n = indice_por_fecha[dia]
-        print(f"\n--- {dia.isoformat()} viaje {n}: {v['monto']} MXN ({v['titulo'][:30]}) ---")
         try:
             resp = ctx.request.get(pdf, max_redirects=5)
             if resp.ok:
                 destino = salida / f"{dia.isoformat()}-uber-factura-{n}.pdf"
                 destino.write_bytes(resp.body())
                 guardados.append(destino)
-                print(f"    guardado: {destino.name} ({len(resp.body()) // 1024} KB)")
+                p_ok(f"{dia.strftime('%d/%m')}  {v['monto']} MXN  {v['titulo'][:28]}  ->  {destino.name}")
             else:
-                print(f"    la descarga respondio {resp.status}")
+                p_error(f"La descarga respondio {resp.status}.")
         except Exception as exc:  # noqa: BLE001
-            print(f"    fallo la descarga: {exc}")
+            p_error(f"Fallo la descarga: {exc}")
 
     if not guardados:
-        print("\nNo se descargo ninguna factura.")
+        print()
+        p_error("No se descargo ninguna factura.")
         return 1
 
     nombre_zip = (
@@ -491,9 +526,10 @@ def _descargar(ctx, page, args) -> int:
         for pdf in guardados:
             zf.write(pdf, pdf.name)
 
-    print(f"\n{len(guardados)} factura(s) descargada(s).")
-    print(f"ZIP listo: {zip_path}")
-    print("En la app: boton 'Importar facturas Uber' > eliges ese ZIP.")
+    print()
+    p_titulo(f"LISTO: {len(guardados)} FACTURA(S)")
+    p_ok(f"ZIP: {zip_path.name}")
+    p_info("En la app: boton Facturas > eliges ese ZIP.")
     return 0
 
 
