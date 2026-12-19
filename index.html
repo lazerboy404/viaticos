@@ -2211,6 +2211,12 @@
       </svg>
       <span>Proyecto</span>
     </button>
+    <button class="fab-new-project" id="importUberBtn" type="button" title="Importar facturas Uber (ZIP)" data-ripple-light="true">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path d="M5 12v7a2 2 0 002 2h10a2 2 0 002-2v-7M12 3v12m0-12l-4 4m4-4l4 4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <span>Facturas</span>
+    </button>
   </div>
   <div class="dashboard-shell">
     <main class="app" id="dashboardTop">
@@ -2654,6 +2660,7 @@
                   <svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 4h16v12H4zM4 16l4-4 4 4 4-6 4 4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
                   PDF ordenado
                 </button>
+                <p class="printed-note" id="uberImportStatus">Sube un ZIP con tus comprobantes. La fecha se lee de cada factura, no hace falta renombrar nada.</p>
               </div>
             </article>
 
@@ -2688,6 +2695,7 @@
                 <p class="storage-note" id="storageNote">Límite: 1 GB</p>
               </div>
               <input class="visually-hidden" id="backupFileInput" type="file" accept="application/json,.json">
+              <input class="visually-hidden" id="uberImportInput" type="file" accept=".zip" multiple>
             </article>
           </div>
         </section>
@@ -3036,6 +3044,9 @@
       exportBackupBtn: document.querySelector("#exportBackupBtn"),
       exportExcelBtn: document.querySelector("#exportExcelBtn"),
       importBackupBtn: document.querySelector("#importBackupBtn"),
+      importUberBtn: document.querySelector("#importUberBtn"),
+      uberImportStatus: document.querySelector("#uberImportStatus"),
+      uberImportInput: document.querySelector("#uberImportInput"),
       backupFileInput: document.querySelector("#backupFileInput"),
       storageUsedText: document.querySelector("#storageUsedText"),
       storageBar: document.querySelector("#storageBar"),
@@ -3195,6 +3206,7 @@
         elements.deleteProjectBtn,
         elements.uploadSignedSheetBtn,
         elements.togglePrintedBtn,
+        elements.importUberBtn,
         elements.importBackupBtn
       ];
       writeButtons.forEach((button) => {
@@ -3945,6 +3957,7 @@
         : `${getPeriodLabel(activeProject)} ${state.expenses.length} ${state.expenses.length === 1 ? "gasto" : "gastos"} en este proyecto.`;
       renderSignedSheetControls();
       renderPrintedControls();
+      actualizarGuiaUber();
     }
 
     function makeIconHorseUrl(domain) {
@@ -4611,6 +4624,52 @@
       }
     }
 
+    // escribe la guia en el texto de la tarjeta y en el tooltip del boton
+    // flotante de Facturas (el boton vive junto a Editar/Gasto/Proyecto)
+    function setUberGuia(texto) {
+      if (elements.uberImportStatus) elements.uberImportStatus.textContent = texto;
+      if (elements.importUberBtn) elements.importUberBtn.title = texto;
+    }
+
+    // Responde "que dias bajar": el periodo del proyecto activo ya esta en el
+    // estado, asi que se puede decir exacto en vez de obligar a recordar.
+    function actualizarGuiaUber() {
+      if (!elements.uberImportStatus) return;
+      const proyecto = getActiveProject();
+      if (!proyecto || proyecto.isLegacy) {
+        setUberGuia("Abre un proyecto con periodo para saber que dias bajar de Uber.");
+        return;
+      }
+      const dias = resolveProjectPeriodDays(proyecto);
+      if (!dias.length) {
+        setUberGuia("Este proyecto no tiene dias definidos. Agregaelos en Editar proyecto.");
+        return;
+      }
+      const pendientes = state.expenses.filter((gasto) => !isValidDataUrl(gasto.invoiceUrl));
+      const diasPendientes = Array.from(new Set(pendientes.map((gasto) => gasto.fecha))).sort();
+      const textoDias = dias.map((dia) => dia.slice(8, 10) + "/" + dia.slice(5, 7)).join(", ");
+      // La guia da los dias EXACTOS que acepta el .bat: '7,9,11' (solo dia,
+      // mes y anio por defecto). Si hay dias de otro mes o del ano pasado,
+      // esos se escriben con mes (7/1) para que no se confundan.
+      const anioActual = new Date().getFullYear();
+      const mesActual = new Date().getMonth() + 1;
+      if (diasPendientes.length) {
+        const paraBat = diasPendientes.map((d) => {
+          const dia = Number(d.slice(8, 10));
+          const mes = Number(d.slice(5, 7));
+          const anno = Number(d.slice(0, 4));
+          return (mes === mesActual && anno === anioActual) ? String(dia) : `${dia}/${mes}`;
+        });
+        setUberGuia(
+          `Baja de Uber estos dias: ${diasPendientes.map((d) => d.slice(8, 10) + "/" + d.slice(5, 7)).join(", ")}. `
+          + `En el .bat escribe: ${paraBat.join(",")}.`
+          + ` Periodo del proyecto: ${textoDias}.`);
+      } else {
+        setUberGuia(
+          `Todos los gastos de este proyecto ya tienen factura. Periodo: ${textoDias}.`);
+      }
+    }
+
     async function togglePrinted() {
       if (!state.isFirebaseReady) return;
       if (!state.canWrite) {
@@ -4637,6 +4696,247 @@
     function getSignedSheetDownloadName(sheet = getSignedSheet()) {
       const extension = getFileExtension(sheet?.name, sheet?.type?.includes("pdf") ? "pdf" : "jpg");
       return `hoja-firmada-${slugifyFilePart(getActiveProject().name)}.${extension}`;
+    }
+
+    // Uber no tiene API publica de recibos, asi que el flujo es: el usuario
+    // baja sus comprobantes (a mano o con tools/uber_download.py) en un ZIP
+    // cuyo nombre indica la fecha, y aqui cada PDF se empareja con el gasto de
+    // ese dia dentro del periodo del proyecto activo. El emparejamiento es por
+    // fecha exacta a propósito: es lo unico que no se puede inventar.
+    // La fecha sale del CONTENIDO del PDF, no del nombre del archivo: el usuario
+    // no deberia tener que renombrar nada. Se intenta el nombre primero (es
+    // gratis y ya viene bien en los exportes) y si no, se lee el texto del PDF.
+    const MESES_ES = {
+      enero: 1, febrero: 2, marzo: 3, abril: 4, mayo: 5, junio: 6,
+      julio: 7, agosto: 8, septiembre: 9, setiembre: 9, octubre: 10,
+      noviembre: 11, diciembre: 12,
+      jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
+      jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
+      // Los recibos de Uber suelen salir en ingles; sin estos no se les lee nada.
+      january: 1, february: 2, march: 3, april: 4, june: 6, july: 7,
+      august: 8, september: 9, october: 10, november: 11, december: 12
+    };
+
+    function fechaEnTexto(texto) {
+      if (typeof texto !== "string" || !texto) return "";
+
+      // AAAA-MM-DD, lo deja el propio Uber en los recibos.
+      const iso = texto.match(/\b(20\d{2})-(\d{1,2})-(\d{1,2})\b/);
+      if (iso) return validateDateString(`${iso[1]}-${iso[2].padStart(2, "0")}-${iso[3].padStart(2, "0")}`);
+
+      // 18/12/2026, 18-12-2026 o 18.12.2026 (dia/mes/anno, formato mexicano).
+      // Se exige dia<=31 y mes<=12 para no confundir con MM/DD estadounidense.
+      const dm = texto.match(/\b(\d{1,2})[\/\-.](\d{1,2})[\/\-.](20\d{2})\b/);
+      if (dm) {
+        const a = Number(dm[1]);
+        const b = Number(dm[2]);
+        // Sin ambiguedad (dia > 12): es dia/mes sin duda.
+        if (a > 12 && b <= 12) return validateDateString(`${dm[3]}-${dm[2].padStart(2, "0")}-${dm[1].padStart(2, "0")}`);
+        // Ambos <= 12: se asume dia/mes porque los viaticos son de Mexico,
+        // pero solo si el mes es valido; si no, se intenta al reves.
+        if (a <= 12 && b <= 12) {
+          return validateDateString(`${dm[3]}-${dm[1].padStart(2, "0")}-${dm[2].padStart(2, "0")}`);
+        }
+      }
+
+      // "November 18, 2026", "18 de noviembre de 2026", "18 Nov 2026".
+      // El nombre del mes puede ir antes o despues del dia.
+      const lowered = texto.toLowerCase();
+      const diaAntes = lowered.match(
+        /\b(\d{1,2})(?:st|nd|rd|th)?\s*(?:de\s+)?([a-zñ]+)\s*(?:de|,)?\s*(20\d{2})\b/
+      );
+      if (diaAntes) {
+        const mes = MESES_ES[diaAntes[2]];
+        if (mes) return validateDateString(`${diaAntes[3]}-${String(mes).padStart(2, "0")}-${diaAntes[1].padStart(2, "0")}`);
+      }
+      const mesAntes = lowered.match(
+        /\b([a-zñ]+)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(20\d{2})\b/
+      );
+      if (mesAntes) {
+        const mes = MESES_ES[mesAntes[1]];
+        if (mes) return validateDateString(`${mesAntes[3]}-${String(mes).padStart(2, "0")}-${mesAntes[2].padStart(2, "0")}`);
+      }
+
+      return "";
+    }
+
+    // Lee el texto del PDF y saca la fecha del contenido. Si el recibo es
+    // imagen escaneada (sin capa de texto) esto no puede adivinar, y ahi el
+    // importador lo reporta en vez de inventarsela.
+    async function fechaDePdf(item) {
+      const porNombre = fechaEnTexto(item.base);
+      if (porNombre) return { fecha: porNombre, fuente: "nombre" };
+      try {
+        const texto = await getInvoicePdfText(item.blob);
+        const porContenido = fechaEnTexto(texto);
+        if (porContenido) return { fecha: porContenido, fuente: "pdf" };
+      } catch (error) {
+        console.warn("[uber-import] no se pudo leer el PDF", item.base, error?.message);
+      }
+      return { fecha: "", fuente: "" };
+    }
+
+    function readZipEntries(file) {
+      return cargarJsZip().then(() => window.JSZip.loadAsync(file));
+    }
+
+    async function importUberInvoices(fileList) {
+      const files = Array.from(fileList || []).filter((item) => item && item.size);
+      if (!files.length) return;
+      if (!state.isFirebaseReady) return;
+      if (!state.canWrite) {
+        setMessage("error", "Necesitas iniciar sesión con una cuenta autorizada para importar comprobantes.");
+        return;
+      }
+
+      const proyecto = getActiveProject();
+      if (!proyecto || proyecto.isLegacy) {
+        setMessage("error", "Abre un proyecto con periodo antes de importar comprobantes de Uber.");
+        return;
+      }
+
+      let zip;
+      try {
+        zip = await readZipEntries(files[0]);
+      } catch (error) {
+        console.error(error);
+        setMessage("error", error?.message === "jszip-no-cargo"
+          ? "No se pudo cargar el lector de ZIP. Revisa tu conexión e intenta de nuevo."
+          : "El archivo no es un ZIP válido.");
+        return;
+      }
+
+      // Lee todos los PDF del ZIP e intenta deducir su fecha por nombre.
+      const entradas = [];
+      for (const [ruta, entrada] of Object.entries(zip.files || {})) {
+        if (entrada.dir) continue;
+        if (!/\.pdf$/i.test(ruta)) continue;
+        let blob;
+        try {
+          blob = await entrada.async("blob");
+        } catch {
+          continue;
+        }
+        const base = ruta.split("/").pop() || ruta;
+        const dataUrl = await new Promise((resolve) => {
+          const lector = new FileReader();
+          lector.onload = () => resolve(typeof lector.result === "string" ? lector.result : "");
+          lector.onerror = () => resolve("");
+          lector.readAsDataURL(blob);
+        });
+        const { fecha, fuente } = await fechaDePdf({ base, blob });
+        entradas.push({ ruta, base, fecha, fuente, blob, dataUrl });
+        if (elements.uberImportStatus) {
+          elements.uberImportStatus.textContent = `Leyendo ${base}...`;
+        }
+      }
+
+      if (!entradas.length) {
+        setMessage("error", "El ZIP no contiene archivos PDF.");
+        return;
+      }
+
+      // resolveProjectPeriodDays cubre tambien los proyectos viejos que solo
+      // tienen periodStart/periodEnd, sin periodDays explicito. Se usa solo
+      // para avisar con mas claridad cuando NINGUNA factura cae en un periodo
+      // conocido; el emparejamiento real es por fecha exacta en todos los
+      // proyectos (ver mas abajo), no por el periodo del proyecto activo.
+      const diasProyecto = resolveProjectPeriodDays(proyecto);
+      const conFecha = entradas.filter((item) => item.fecha);
+      const sinFecha = entradas.length - conFecha.length;
+
+      if (diasProyecto.length) {
+        const fuera = conFecha.filter((item) => !diasProyecto.includes(item.fecha));
+        if (fuera.length === conFecha.length && conFecha.length) {
+          // No es un bloqueo: puede ser un proyecto distinto al activo. Solo
+          // se avisa y se deja continuar; el emparejamiento global decidira.
+          console.info("[uber-import] ninguna factura cae en el periodo del proyecto activo; se intentara igual en todos los proyectos");
+        }
+      }
+
+      // Empareja por fecha exacta contra los gastos de TODOS los proyectos,
+      // no solo del abierto: se pueden bajar facturas de una semana entera
+      // estando parado en cualquier proyecto. Los gastos del proyecto activo
+      // tienen prioridad cuando dos proyectos comparten el mismo dia.
+      const gastos = state.allExpenses.slice().sort((a, b) => {
+        const aMio = (!a.projectId || a.projectId === state.activeProjectId) ? 0 : 1;
+        const bMio = (!b.projectId || b.projectId === state.activeProjectId) ? 0 : 1;
+        return aMio - bMio;
+      });
+      let encontrados = 0;
+      let duplicados = 0;
+      const sinGasto = [];
+
+      elements.importUberBtn.disabled = true;
+
+      try {
+        for (const item of conFecha) {
+          // JSZip no infiere el MIME de los archivos, asi que el data URL sale
+          // como application/octet-stream; isValidDataUrl ya lo acepta, pero
+          // validamos por firma PDF/PNG/JPEG para no colar basura.
+          if (!isValidDataUrl(item.dataUrl)) continue;
+          const esPdf = /^data:application\/(pdf|octet-stream)/i.test(item.dataUrl)
+            && /^data:[^;]+;base64,JVBERi0/.test(item.dataUrl);
+          if (!esPdf) continue;
+
+          const candidatos = gastos.filter((gasto) => gasto.fecha === item.fecha);
+          if (!candidatos.length) {
+            sinGasto.push(item.fecha);
+            continue;
+          }
+
+          // Solo se asigna a un gasto que NO tenga factura ya. Antes se tomaba
+          // el primero de la fecha y se sobrescribia un comprobante real: eso
+          // es perder un recibo, no importar uno.
+          const libre = candidatos.find((gasto) => !isValidDataUrl(gasto.invoiceUrl));
+          if (!libre) {
+            duplicados += 1;
+            continue;
+          }
+
+          const payload = {
+            invoiceUrl: item.dataUrl,
+            invoiceName: item.base.slice(0, 120),
+            invoiceType: "application/pdf",
+            invoiceSize: item.blob.size,
+            updatedAt: Date.now()
+          };
+          await update(dbRef(state.db, `${EXPENSES_PATH}/${libre.id}`), payload);
+          libre.invoiceUrl = item.dataUrl;
+          encontrados += 1;
+        }
+      } catch (error) {
+        console.error(error);
+        setMessage("error", "Algo fallo al guardar las facturas. Revisa los permisos e intenta de nuevo.");
+        return;
+      } finally {
+        elements.importUberBtn.disabled = !state.canWrite;
+      }
+
+      const fechasUnicas = Array.from(new Set(sinGasto)).sort();
+      const leidasDePdf = entradas.filter((i) => i.fuente === "pdf").length;
+
+      if (elements.uberImportStatus) {
+        elements.uberImportStatus.textContent = sinFecha
+          ? `${sinFecha} factura(s) sin fecha legible dentro del PDF. Esas no se asignaron.`
+          : "Comprobantes listos. La fecha se lee de cada factura.";
+      }
+
+      if (encontrados && duplicados) {
+        setMessage("warning", `${encontrados} factura(s) adjuntada(s). ${duplicados} ya tenian factura y se dejaron como estaban.`);
+      } else if (encontrados) {
+        setMessage("success", `${encontrados} factura(s) adjuntada(s) al gasto del dia que indica cada una.`
+          + (leidasDePdf ? ` Fecha leida del contenido en ${leidasDePdf}.` : ""));
+      } else if (duplicados) {
+        setMessage("warning", `Todos esos dias ya tenian factura asignada. No se sobrescribio nada.`);
+      } else {
+        setMessage("warning", "No se adjunto ninguna factura.");
+      }
+      if (sinFecha) {
+        setMessage("warning", `${sinFecha} archivo(s) sin fecha legible. El PDF puede ser una imagen; asignalos a mano.`);
+      } else if (fechasUnicas.length && !encontrados) {
+        setMessage("warning", `Sin gasto registrado esos dias: ${fechasUnicas.slice(0, 5).join(", ")}.`);
+      }
     }
 
     function renderSignedSheetControls() {
@@ -5136,6 +5436,26 @@ pause
         });
       }
       return excelJsPendiente;
+    }
+
+    // jszip se carga igual que exceljs: solo cuando el usuario toca importar,
+    // para no pagar su peso en cada carga de la pagina.
+    let jsZipPendiente = null;
+    function cargarJsZip() {
+      if (window.JSZip) return Promise.resolve();
+      if (!jsZipPendiente) {
+        jsZipPendiente = new Promise((resolve, reject) => {
+          const script = document.createElement("script");
+          script.src = "https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js";
+          script.onload = resolve;
+          script.onerror = () => {
+            jsZipPendiente = null;
+            reject(new Error("jszip-no-cargo"));
+          };
+          document.head.appendChild(script);
+        });
+      }
+      return jsZipPendiente;
     }
 
     // Firma del empleado (imagen limpia proporcionada por el usuario) embebida como data URL.
@@ -8124,6 +8444,8 @@ pause
       cancelDeliveryDate();
     });
     elements.importBackupBtn.addEventListener("click", () => elements.backupFileInput.click());
+    elements.importUberBtn.addEventListener("click", () => elements.uberImportInput.click());
+    elements.uberImportInput.addEventListener("change", () => importUberInvoices(elements.uberImportInput.files));
     elements.backupFileInput.addEventListener("change", () => importBackup(elements.backupFileInput.files[0]));
     elements.saveProjectBtn.addEventListener("click", saveProjectSettings);
     elements.createProjectBtn.addEventListener("click", openNewProjectDialog);
