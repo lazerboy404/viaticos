@@ -4892,10 +4892,18 @@
 
           const candidatos = gastos.filter((gasto) => gasto.fecha === item.fecha);
           if (!candidatos.length) {
-            // No habia gasto ese dia: se crea uno nuevo con los datos del
-            // proyecto activo (concepto UBER, monto y fecha de la factura).
-            // Si no hay periodo que contenga la fecha, se avisa y se omite.
-            if (!isExpenseDateAllowed(item.fecha)) {
+            // No habia gasto ese dia: se crea uno nuevo. Se busca el proyecto
+            // cuyo PERIODO contiene la fecha (no el que esta abierto): asi la
+            // factura cae en el proyecto que le toca aunque estes parado en
+            // otro. Si el proyecto abierto tampoco la contiene, se usa el
+            // abierto; si ninguno la contiene, se avisa y se omite.
+            let destino = null;
+            for (const p of state.projects) {
+              if (!p || p.id === LEGACY_PROJECT_ID) continue;
+              if (resolveProjectPeriodDays(p).includes(item.fecha)) { destino = p; break; }
+            }
+            if (!destino && isExpenseDateAllowed(item.fecha)) destino = proyecto;
+            if (!destino) {
               sinGasto.push(item.fecha);
               continue;
             }
@@ -4918,8 +4926,8 @@
               invoiceName: item.base.slice(0, 120),
               invoiceType: "application/pdf",
               invoiceSize: item.blob.size,
-              projectId: state.activeProjectId,
-              projectName: proyecto.name || "",
+              projectId: destino.id,
+              projectName: destino.name || "",
               createdAt: Date.now(),
               updatedAt: Date.now()
             };
