@@ -4760,10 +4760,20 @@
       return "";
     }
 
-    // Lee el texto del PDF y saca la fecha del contenido. Si el recibo es
-    // imagen escaneada (sin capa de texto) esto no puede adivinar, y ahi el
-    // importador lo reporta en vez de inventarsela.
+    // Determina la fecha de un PDF del ZIP. Orden de confianza:
+    // 1) nombre AAAA-MM-DD-uber-factura-N.pdf: lo escribe el script de
+    //    descarga con la fecha REAL del viaje leida del historial de Uber.
+    // 2) contenido del PDF: solo si el nombre no trae fecha. El recibo de
+    //    Uber trae la fecha de emision/descarga, que puede ser distinta a
+    //    la del viaje, asi que tiene menos confianza que el nombre.
+    // Si el recibo es imagen escaneada (sin capa de texto) nada de esto
+    // adivina, y el importador lo reporta en vez de inventarsela.
     async function fechaDePdf(item) {
+      const alInicio = item.base.match(/^(\d{4}-\d{2}-\d{2})-/);
+      if (alInicio) {
+        const fecha = validateDateString(alInicio[1]);
+        if (fecha) return { fecha, fuente: "nombre" };
+      }
       const porNombre = fechaEnTexto(item.base);
       if (porNombre) return { fecha: porNombre, fuente: "nombre" };
       try {
