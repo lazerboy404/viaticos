@@ -4895,7 +4895,14 @@
             && /^data:[^;]+;base64,JVBERi0/.test(item.dataUrl);
           if (!esPdf) continue;
 
-          const candidatos = gastos.filter((gasto) => gasto.fecha === item.fecha);
+          // Comparacion normalizada: gastos viejos pueden guardar la fecha
+          // en un formato distinto (o con espacios) y un === fallaria, lo
+          // que haria que el importador creyera que el dia no tiene gastos
+          // (y creara un duplicado) o que todos tienen factura (y se
+          // saltara la factura).
+          const candidatos = gastos.filter(
+            (gasto) => validateDateString(String(gasto.fecha || "").trim()) === item.fecha
+          );
           if (!candidatos.length) {
             // No habia gasto ese dia: se crea uno nuevo. Se busca el proyecto
             // cuyo PERIODO contiene la fecha (no el que esta abierto): asi la
@@ -4937,6 +4944,11 @@
               updatedAt: Date.now()
             };
             await set(push(dbRef(state.db, EXPENSES_PATH)), payloadNuevo);
+            // Registrar el gasto recien creado en memoria: si el mismo ZIP
+            // trae otra factura del mismo dia, la siguiente iteracion debe
+            // verla como ya existente (con factura) y crear un gasto nuevo
+            // en vez de entrar en el bloque "no hay candidatos" otra vez.
+            gastos.push({ id: `local-${Date.now()}-${creados}`, ...payloadNuevo });
             creados += 1;
             continue;
           }
@@ -5012,6 +5024,9 @@
             updatedAt: Date.now()
           };
           await set(push(dbRef(state.db, EXPENSES_PATH)), payloadNuevo);
+          // Registrarlo en memoria para que la siguiente factura del mismo
+          // dia lo vea como existente y no intente crear otro gasto.
+          gastos.push({ id: `local-${Date.now()}-${creados}`, ...payloadNuevo });
           creados += 1;
           continue;
         }
