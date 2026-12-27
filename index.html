@@ -4941,25 +4941,79 @@
             continue;
           }
 
-          // Solo se asigna a un gasto que NO tenga factura ya. Antes se tomaba
-          // el primero de la fecha y se sobrescribia un comprobante real: eso
-          // es perder un recibo, no importar uno.
-          const libre = candidatos.find((gasto) => !isValidDataUrl(gasto.invoiceUrl));
-          if (!libre) {
+          // Regla: cada PDF del ZIP genera exactamente un gasto ese dia.
+          // 1) Si el dia tiene gastos SIN factura, la primera factura cae en
+          //    el primero libre (preserva los gastos que ya registraste).
+          // 2) Si el dia tiene gastos pero ya todos tienen factura, se
+          //    CREA un gasto nuevo por cada factura restante: antes se
+          //    descartaba como duplicado y la factura se perdia.
+          // 3) Si ese PDF ya esta importado (mismo nombre de archivo), se
+          //    cuenta como duplicado y no se toca nada. Esto hace la
+          //    re-importacion del mismo ZIP segura.
+          const yaImportado = candidatos.some(
+            (gasto) => gasto.invoiceName === item.base.slice(0, 120)
+          );
+          if (yaImportado) {
             duplicados += 1;
             continue;
           }
 
-          const payload = {
+          const libre = candidatos.find((gasto) => !isValidDataUrl(gasto.invoiceUrl));
+          if (libre) {
+            const payload = {
+              invoiceUrl: item.dataUrl,
+              invoiceName: item.base.slice(0, 120),
+              invoiceType: "application/pdf",
+              invoiceSize: item.blob.size,
+              updatedAt: Date.now()
+            };
+            await update(dbRef(state.db, `${EXPENSES_PATH}/${libre.id}`), payload);
+            libre.invoiceUrl = item.dataUrl;
+            libre.invoiceName = item.base.slice(0, 120);
+            encontrados += 1;
+            continue;
+          }
+
+          // No hay gastos libres: se crea un gasto nuevo UBER/TRANSPORTE en
+          // el proyecto dueño del día (mismo criterio que cuando el día no
+          // tiene ningún gasto).
+          let destino = null;
+          for (const p of state.projects) {
+            if (!p || p.id === LEGACY_PROJECT_ID) continue;
+            if (resolveProjectPeriodDays(p).includes(item.fecha)) { destino = p; break; }
+          }
+          if (!destino && isExpenseDateAllowed(item.fecha)) destino = proyecto;
+          if (!destino) {
+            sinGasto.push(item.fecha);
+            continue;
+          }
+          let monto = 0;
+          try {
+            const texto = await getInvoicePdfText(item.dataUrl);
+            const total = findInvoiceTotal(texto);
+            if (total > 0) monto = total;
+          } catch {
+            // sin monto legible: queda en 0 y se ajusta a mano
+          }
+          const payloadNuevo = {
+            concepto: "UBER",
+            nombreGasto: "TRANSPORTE",
+            conceptoCompleto: "UBER TRANSPORTE",
+            monto,
+            fecha: item.fecha,
+            valeAzul: false,
             invoiceUrl: item.dataUrl,
             invoiceName: item.base.slice(0, 120),
             invoiceType: "application/pdf",
             invoiceSize: item.blob.size,
+            projectId: destino.id,
+            projectName: destino.name || "",
+            createdAt: Date.now(),
             updatedAt: Date.now()
           };
-          await update(dbRef(state.db, `${EXPENSES_PATH}/${libre.id}`), payload);
-          libre.invoiceUrl = item.dataUrl;
-          encontrados += 1;
+          await set(push(dbRef(state.db, EXPENSES_PATH)), payloadNuevo);
+          creados += 1;
+          continue;
         }
       } catch (error) {
         console.error(error);
@@ -4974,7 +5028,7 @@
       const resumen = [];
       if (encontrados) resumen.push(`${encontrados} factura(s) adjuntada(s) a gasto existente`);
       if (creados) resumen.push(`${creados} gasto(s) de Uber creado(s) automaticamente`);
-      if (duplicados) resumen.push(`${duplicados} ya tenian factura`);
+      if (duplicados) resumen.push(`${duplicados} factura(s) ya importadas (no se duplica)`);
 
       if (elements.uberImportStatus) {
         elements.uberImportStatus.textContent = sinFecha
