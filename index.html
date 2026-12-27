@@ -4970,7 +4970,26 @@
             continue;
           }
 
-          const libre = candidatos.find((gasto) => !isValidDataUrl(gasto.invoiceUrl));
+          // Empareja por MONTO, no por orden. El primer gasto libre del dia
+          // puede ser otro viaje: pegarle la factura por posicion dejaba
+          // facturas invertidas (ej. la de 199.93 en el gasto de otra
+          // factura). Se lee el total de la factura y se busca el gasto
+          // libre cuyo monto coincide; si ninguno coincide, se crea un
+          // gasto nuevo con ese total.
+          let totalFactura = 0;
+          try {
+            const texto = await getInvoicePdfText(item.dataUrl);
+            totalFactura = findInvoiceTotal(texto);
+          } catch {
+            // sin total legible: se cae al gasto libre por orden, como antes
+          }
+          // Sin coincidencia de monto se crea un gasto nuevo con el total
+          // leído: pegar la factura al primer gasto libre por orden era el
+          // bug que invertía facturas entre gastos del mismo día.
+          const libres = candidatos.filter((gasto) => !isValidDataUrl(gasto.invoiceUrl));
+          const libre = totalFactura > 0
+            ? libres.find((gasto) => Math.abs(parseMoney(gasto.monto) - totalFactura) <= 0.01)
+            : null;
           if (libre) {
             const payload = {
               invoiceUrl: item.dataUrl,
@@ -4986,9 +5005,8 @@
             continue;
           }
 
-          // No hay gastos libres: se crea un gasto nuevo UBER/TRANSPORTE en
-          // el proyecto dueño del día (mismo criterio que cuando el día no
-          // tiene ningún gasto).
+          // No hay gasto libre con ese monto: se crea un gasto nuevo
+          // UBER/TRANSPORTE en el proyecto dueño del día.
           let destino = null;
           for (const p of state.projects) {
             if (!p || p.id === LEGACY_PROJECT_ID) continue;
@@ -4999,13 +5017,15 @@
             sinGasto.push(item.fecha);
             continue;
           }
-          let monto = 0;
-          try {
-            const texto = await getInvoicePdfText(item.dataUrl);
-            const total = findInvoiceTotal(texto);
-            if (total > 0) monto = total;
-          } catch {
-            // sin monto legible: queda en 0 y se ajusta a mano
+          let monto = totalFactura;
+          if (!monto) {
+            try {
+              const texto = await getInvoicePdfText(item.dataUrl);
+              const total = findInvoiceTotal(texto);
+              if (total > 0) monto = total;
+            } catch {
+              // sin monto legible: queda en 0 y se ajusta a mano
+            }
           }
           const payloadNuevo = {
             concepto: "UBER",
