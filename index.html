@@ -4924,7 +4924,8 @@
               const texto = await getInvoicePdfText(item.dataUrl);
               const total = findInvoiceTotal(texto);
               if (total > 0) monto = total;
-            } catch {
+            } catch (error) {
+              console.warn("[uber-import] no se pudo leer el total de", item.base, error);
               // sin monto legible: queda en 0 y se ajusta a mano
             }
             const payloadNuevo = {
@@ -4980,8 +4981,11 @@
           try {
             const texto = await getInvoicePdfText(item.dataUrl);
             totalFactura = findInvoiceTotal(texto);
-          } catch {
-            // sin total legible: se cae al gasto libre por orden, como antes
+          } catch (error) {
+            // sin total legible: el importador ya no pega la factura a un
+            // gasto por orden (eso invertia facturas). Se crea un gasto
+            // nuevo con monto 0 y se ajusta a mano; asi nada queda cruzado.
+            console.warn("[uber-import] no se pudo leer el total de", item.base, error);
           }
           // Sin coincidencia de monto se crea un gasto nuevo con el total
           // leído: pegar la factura al primer gasto libre por orden era el
@@ -7769,9 +7773,27 @@ pause
       }
       const pdfjs = await pdfModulePromise;
       pdfjs.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.10.38/pdf.worker.min.mjs";
-      const arrayBuffer = source instanceof File
-        ? await source.arrayBuffer()
-        : await (await fetch(source)).arrayBuffer();
+      // Se acepta File, Blob o data URL/URL. fetch() de un data URL devuelve
+      // error en algunos navegadores, y esa era la causa de que el monto
+      // quedara en 0 y el importador creara gastos duplicados: mejor se
+      // decodifica el data URL a bytes directamente.
+      let arrayBuffer;
+      if (source instanceof File || source instanceof Blob) {
+        arrayBuffer = await source.arrayBuffer();
+      } else if (typeof source === "string" && source.startsWith("data:")) {
+        const comma = source.indexOf(",");
+        const head = source.slice(0, comma);
+        if (/;base64/i.test(head)) {
+          const binary = atob(source.slice(comma + 1));
+          const bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+          arrayBuffer = bytes.buffer;
+        } else {
+          arrayBuffer = new TextEncoder().encode(decodeURIComponent(source.slice(comma + 1))).buffer;
+        }
+      } else {
+        arrayBuffer = await (await fetch(source)).arrayBuffer();
+      }
       const pdf = await pdfjs.getDocument({ data: new Uint8Array(arrayBuffer) }).promise;
       const pageDetails = [];
       for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
