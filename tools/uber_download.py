@@ -487,7 +487,10 @@ def _descargar(ctx, page, args) -> int:
     if not any("csrf" in k.lower() for k in headers):
         p_aviso("No capture el csrf; las llamadas pueden fallar.")
 
-    guardados: list[Path] = []
+    # solo el ZIP: los bytes de cada PDF quedan en memoria y no se escriben
+    # sueltos en disco. Antes se guardaba cada PDF y luego se empaquetaba;
+    # eso dejaba una copia suelta por factura que no se necesita.
+    descargados: list[tuple[str, bytes]] = []
     indice_por_fecha: dict[date, int] = {}
     for v in rango[: args.max]:
         dia = v["fecha"]
@@ -499,19 +502,18 @@ def _descargar(ctx, page, args) -> int:
             continue
         indice_por_fecha[dia] = indice_por_fecha.get(dia, 0) + 1
         n = indice_por_fecha[dia]
+        nombre = f"{dia.isoformat()}-uber-factura-{n}.pdf"
         try:
             resp = ctx.request.get(pdf, max_redirects=5)
             if resp.ok:
-                destino = salida / f"{dia.isoformat()}-uber-factura-{n}.pdf"
-                destino.write_bytes(resp.body())
-                guardados.append(destino)
-                p_ok(f"{dia.strftime('%d/%m')}  {v['monto']} MXN  {v['titulo'][:28]}  ->  {destino.name}")
+                descargados.append((nombre, resp.body()))
+                p_ok(f"{dia.strftime('%d/%m')}  {v['monto']} MXN  {v['titulo'][:28]}  ->  {nombre}")
             else:
                 p_error(f"La descarga respondio {resp.status}.")
         except Exception as exc:  # noqa: BLE001
             p_error(f"Fallo la descarga: {exc}")
 
-    if not guardados:
+    if not descargados:
         print()
         p_error("No se descargo ninguna factura.")
         return 1
@@ -523,11 +525,11 @@ def _descargar(ctx, page, args) -> int:
     )
     zip_path = salida / nombre_zip
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for pdf in guardados:
-            zf.write(pdf, pdf.name)
+        for nombre, datos in descargados:
+            zf.writestr(nombre, datos)
 
     print()
-    p_titulo(f"LISTO: {len(guardados)} FACTURA(S)")
+    p_titulo(f"LISTO: {len(descargados)} FACTURA(S)")
     p_ok(f"ZIP: {zip_path.name}")
     p_info("En la app: boton Facturas > eliges ese ZIP.")
     return 0
